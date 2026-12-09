@@ -1,0 +1,62 @@
+#!/bin/bash
+# 결제 서버 부팅 스크립트 (Terraform templatefile로 값이 채워짐)
+set -euxo pipefail
+exec > >(tee /var/log/payapp-bootstrap.log) 2>&1
+
+dnf install -y python3 python3-pip
+
+useradd --system --home-dir /opt/payapp --shell /sbin/nologin payapp || true
+mkdir -p /opt/payapp
+
+# RDS TLS 접속용 CA 번들
+curl -fsSL -o /opt/payapp/rds-ca.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+
+python3 -m venv /opt/payapp/venv
+/opt/payapp/venv/bin/pip install --quiet --upgrade pip
+/opt/payapp/venv/bin/pip install --quiet "flask==3.0.3" "gunicorn==22.0.0" "pymysql[rsa]==1.1.1" boto3
+
+cat > /opt/payapp/app.py <<'PYEOF'
+${app_py}
+PYEOF
+
+cat > /opt/payapp/migrate.py <<'PYEOF'
+${migrate_py}
+PYEOF
+
+# DB 접속 정보 (root만 읽기 가능)
+# 샌드박스는 Secrets Manager를 쓸 수 없어 환경 파일로 전달합니다. 운영에서는 Secrets Manager 사용.
+cat > /etc/payapp.env <<'ENVEOF'
+DB_HOST=${db_host}
+DB_PORT=${db_port}
+DB_NAME=${db_name}
+DB_USER=${db_user}
+DB_PASSWORD=${db_password}
+RECEIPT_BUCKET=${receipt_bucket}
+AWS_REGION=${region}
+AWS_DEFAULT_REGION=${region}
+ENVEOF
+chmod 600 /etc/payapp.env
+
+chown -R payapp:payapp /opt/payapp
+
+cat > /etc/systemd/system/payapp.service <<'UNITEOF'
+[Unit]
+Description=Payment API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=payapp
+Group=payapp
+WorkingDirectory=/opt/payapp
+EnvironmentFile=/etc/payapp.env
+ExecStart=/opt/payapp/venv/bin/gunicorn --workers 2 --threads 4 --timeout 60 --bind 0.0.0.0:8080 app:app
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+
+systemctl daemon-reload
+systemctl enable --now payapp
